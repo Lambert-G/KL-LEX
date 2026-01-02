@@ -658,7 +658,7 @@ class DummyGorgeEnv:
         r2_sparse = float(collected_now - getattr(self, "collected_prev", 0))
         self.collected_prev = collected_now
 
-        r2_total = r2_step + r2_sparse * 0.2
+        r2_total = r2_step + r2_sparse * 2
 
         truncated = (self.steps >= self.max_steps)
         # ---------- r3：路径代价（每步 -0.01，可以加回头惩罚） ----------

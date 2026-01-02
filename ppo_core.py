@@ -31,10 +31,11 @@ def ppo_loss_step_lex(
     """
     KL-Lex PPO（三层）：
     - 先对每个目标通道分别算 PPO surrogate K_raw[0/1/2]
-    - 用 ∥∇_θ K_raw[i]∥² 作为 KL-based priority
-    - 当 priority_order 为 None 时，用 KL priority 排序得到 K1/K2/K3
-      否则优先使用外部给定的 priority_order（例如 RTR-hard 模式）
+    - 本函数仅负责：在“给定 priority_order 的前提下”计算三层 Lex surrogate 并反传更新
+    - priority_order 的推断（结构KL/奖励/优势/梯度等）在 ppo_dist.py 的 update 级逻辑中完成，
+      并必须通过 priority_order 传入本函数。
     """
+
     # ---------- 1. 前向：logits + 3-head values ----------
     logits, values = model(maps, tokens, masks)   # logits:[B,A], values:[B,3]
     v_goal  = values[:, 0]

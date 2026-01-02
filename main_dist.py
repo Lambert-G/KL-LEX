@@ -43,6 +43,10 @@ def parse_args():
     p.add_argument("--eval-episodes", type=int, default=3, help="评估回合数")
     p.add_argument("--render", action="store_true", help="评估时是否渲染/打印环境地图")
 
+    # ✅ Baseline algorithm switch
+    p.add_argument("--baseline-algo", type=str, default="kl_lex",
+                   choices=["kl_lex","fixed_lex","soft_lex","reward_lex","adv_lex","comoga","gcr"],
+                   help="选择对比算法：kl_lex=你的方法; fixed_lex/soft_lex; reward_lex/adv_lex; comoga/gcr")
 
     return p.parse_args()
 
@@ -75,7 +79,7 @@ def main():
     tasks = [int(x) for x in args.tasks.split(",") if x.strip().isdigit()]
     initial_task = (tasks[0] if len(tasks) > 0 else args.task_id)
 
-    env_fns = [make_env(usr_conf, i, args.task_id) for i in range(args.num_envs)]
+    env_fns = [make_env(usr_conf, i, initial_task) for i in range(args.num_envs)]
 
     cfg = PPOConfig(
         num_envs=args.num_envs,
@@ -99,6 +103,7 @@ def main():
         task_id=args.task_id,
         task_list=tasks,  # [] 表示单任务
         task_switch_every=args.task_switch_every,
+        baseline_algo=args.baseline_algo,
     )
 
     if cfg.eval_only:
@@ -109,6 +114,10 @@ def main():
         mean, std = evaluate_greedy(eval_env_fn, model, cfg.eval_episodes, cfg.device, render=cfg.render)
         print(f"[EvalOnly] return_mean={mean:.2f} ± {std:.2f}")
         return
+
+    print("=" * 60)
+    print(f"[RUN CONFIG] baseline_algo = {cfg.baseline_algo}")
+    print("=" * 60)
 
     print(
         f"[Launch] PPO | env_random={args.env_random}, seed={cfg.seed}, "

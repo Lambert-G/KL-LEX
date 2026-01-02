@@ -11,6 +11,14 @@ from ppo_core import ppo_loss_step_lex
 from vec_env import SubprocVecEnv
 import os, random, numpy as np
 from typing import List, Optional
+from priority_baselines import (
+    infer_order_by_reward_magnitude,
+    infer_order_by_advantage_magnitude,
+    comoga_step,
+    gcrppo_step,
+    CoMOGAConfig,
+    GCRPPOConfig,
+)
 
 @dataclass
 class PPOConfig:
@@ -49,6 +57,10 @@ class PPOConfig:
     task_id: int = 1  # 单任务时使用
     task_list: Optional[List[int]] = None  # 例如 [1,2,3]；None/[] 表示单任务
     task_switch_every: int = 0
+
+
+    # === Baseline algorithm switch ===
+    baseline_algo: str = "kl_lex"  # kl_lex|fixed_lex|soft_lex|reward_lex|adv_lex|comoga|gcr
 
     # === Lexicographic PPO 相关参数 ===
     use_lex: bool = True  # 开关，先默认 True
@@ -574,10 +586,16 @@ def compute_update_priority_and_weights(
                     D_i = torch.tensor(0.0, device=device)
 
             D_list.append(D_i)
+            # ---- 统计一些可解释的附加量，保证 disc_stats 始终是 6 元组 ----
+            coverage = float(pos_mask.float().mean().item())  # 正样本比例（代表“该通道正向信号覆盖率”）
+            strength = float((pos_mask | neg_mask).float().mean().item())  # 被判别器使用的“标注样本比例”（排除 neutral）
+
             disc_stats.append((
-                float(D_i.item()),
-                thr_pos, thr_neg,
-                float(delta),
+                float(D_i.item()),  # D_i
+                coverage,  # coverage
+                thr_pos, thr_neg,  # thresholds
+                strength,  # strength (labeled ratio)
+                float(delta),  # delta
             ))
 
         D_vec = torch.stack(D_list)
@@ -632,17 +650,72 @@ def ppo_update(
     # ====== 纯 KL–Lex：优先级由 KL proxy（判别器/阈值）决定，权重由 D 归一化决定 ======
     base_b1, base_b2, base_b3 = cfg.beta1, cfg.beta2, cfg.beta3
 
-    D_vec_u, order, fixed_beta_eff, disc_stats = compute_update_priority_and_weights(
-        model,
-        b_maps, b_tokens, b_masks,
-        b_actions,
-        b_dA1, b_dA2, b_dA3,
-        base_b1, base_b2, base_b3,
-        cfg=cfg,
-        discs=discs,
-        disc_optimizers=disc_optimizers,
-    )
+    # defaults (will be overwritten by specific baselines)
+    D_vec_u = torch.zeros(3, device=cfg.device)
+    order = (0,1,2)
+    fixed_beta_eff = (base_b1, base_b2, base_b3)
+    disc_stats = None
 
+
+
+    # --- choose ordering / update rule by baseline_algo ---
+    algo = getattr(cfg, "baseline_algo", "kl_lex")
+    
+    if algo == "kl_lex":
+        # order & weights inferred from (discriminator/td) KL proxy
+        D_vec_u, order, fixed_beta_eff, disc_stats = compute_update_priority_and_weights(
+            model,
+            b_maps, b_tokens, b_masks,
+            b_actions,
+            b_dA1, b_dA2, b_dA3,
+            base_b1, base_b2, base_b3,
+            cfg=cfg,
+            discs=discs,
+            disc_optimizers=disc_optimizers,
+        )
+    
+    elif algo == "fixed_lex":
+        # fixed semantic order: goal > chest > path
+        order = (0, 1, 2)
+        fixed_beta_eff = (base_b1, base_b2, base_b3)
+        D_vec_u = torch.tensor([3.0, 2.0, 1.0], device=cfg.device)
+    
+    elif algo == "soft_lex":
+        # same as fixed_lex; the "soft" part is already implemented by (lambda,k,tau)
+        order = (0, 1, 2)
+        fixed_beta_eff = (base_b1, base_b2, base_b3)
+        D_vec_u = torch.tensor([3.0, 2.0, 1.0], device=cfg.device)
+    
+    elif algo == "reward_lex":
+        # order by reward magnitude (update-level)
+        order = infer_order_by_reward_magnitude([b_r1, b_r2, b_r3])
+        fixed_beta_eff = (base_b1, base_b2, base_b3)
+        D_vec_u = torch.tensor([
+            float(b_r1.abs().mean().item()),
+            float(b_r2.abs().mean().item()),
+            float(b_r3.abs().mean().item()),
+        ], device=cfg.device)
+    
+    elif algo == "adv_lex":
+        # order by advantage magnitude (raw, update-level)
+        order = infer_order_by_advantage_magnitude([b_adv1_raw, b_adv2_raw, b_adv3_raw])
+        fixed_beta_eff = (base_b1, base_b2, base_b3)
+        D_vec_u = torch.tensor([
+            float(b_adv1_raw.abs().mean().item()),
+            float(b_adv2_raw.abs().mean().item()),
+            float(b_adv3_raw.abs().mean().item()),
+        ], device=cfg.device)
+    
+    elif algo in ["comoga", "gcr"]:
+        # these baselines do NOT use lex ordering
+        order = None
+        fixed_beta_eff = (base_b1, base_b2, base_b3)
+        D_vec_u = torch.zeros(3, device=cfg.device)
+    
+    else:
+        raise ValueError(f"Unknown cfg.baseline_algo: {algo}")
+    
+    
     n = b_actions.shape[0]
     inds = torch.randperm(n, device=cfg.device)
 
@@ -669,34 +742,81 @@ def ppo_update(
     for _ in range(cfg.update_epochs):
         for s in range(0, n, cfg.minibatch_size):
             mb = inds[s:s + cfg.minibatch_size]
-            loss, m = ppo_loss_step_lex(
-                model,
-                b_maps[mb], b_tokens[mb], b_masks[mb],
-                b_actions[mb], b_lps[mb],
-                b_adv1[mb], b_ret1[mb],
-                b_adv2[mb], b_ret2[mb],
-                b_adv3[mb], b_ret3[mb],
-                b_r1[mb], b_r2[mb], b_r3[mb],
-                b_goal_mask[mb], b_chest_mask[mb],
-                clip_coef=cfg.clip_coef,
-                vf_coef=cfg.vf_coef,
-                ent_coef=cfg.ent_coef,
-                beta1=base_b1,
-                beta2=base_b2,
-                beta3=base_b3,
-                lambda1=lambda1,
-                k1=k1,
-                tau1=cfg.lex_tau1,
-                lambda2=lambda2,
-                k2=k2,
-                tau2=cfg.lex_tau2,
-                priority_order=order,
-                fixed_beta_eff=fixed_beta_eff,
-            )
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-            optimizer.step()
+            if algo in ["kl_lex","fixed_lex","soft_lex","reward_lex","adv_lex"]:
+                loss, m = ppo_loss_step_lex(
+                    model,
+                    b_maps[mb], b_tokens[mb], b_masks[mb],
+                    b_actions[mb], b_lps[mb],
+                    b_adv1[mb], b_ret1[mb],
+                    b_adv2[mb], b_ret2[mb],
+                    b_adv3[mb], b_ret3[mb],
+                    b_r1[mb], b_r2[mb], b_r3[mb],
+                    b_goal_mask[mb], b_chest_mask[mb],
+                    clip_coef=cfg.clip_coef,
+                    vf_coef=cfg.vf_coef,
+                    ent_coef=cfg.ent_coef,
+                    beta1=base_b1,
+                    beta2=base_b2,
+                    beta3=base_b3,
+                    lambda1=lambda1,
+                    k1=k1,
+                    tau1=cfg.lex_tau1,
+                    lambda2=lambda2,
+                    k2=k2,
+                    tau2=cfg.lex_tau2,
+                    priority_order=order,
+                    fixed_beta_eff=fixed_beta_eff,
+                )
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+
+            else:
+                # CoMOGA / GCR-PPO: gradient aggregation/surgery (no lex constraints)
+                logits, values = model(b_maps[mb], b_tokens[mb], b_masks[mb])
+                dist = Categorical(logits=logits)
+                new_logprobs = dist.log_prob(b_actions[mb])
+                entropy = dist.entropy().mean()
+
+                ratio = (new_logprobs - b_lps[mb]).exp()
+                clipped_ratio = torch.clamp(ratio, 1 - cfg.clip_coef, 1 + cfg.clip_coef)
+
+                # per-objective PPO policy losses (to MINIMIZE)
+                pg_loss0 = -torch.min(ratio * b_adv1[mb], clipped_ratio * b_adv1[mb]).mean()
+                pg_loss1 = -torch.min(ratio * b_adv2[mb], clipped_ratio * b_adv2[mb]).mean()
+                pg_loss2 = -torch.min(ratio * b_adv3[mb], clipped_ratio * b_adv3[mb]).mean()
+
+                # critic loss (shared) + entropy bonus (shared)
+                v_loss_goal  = F.mse_loss(values[:, 0], b_ret1[mb])
+                v_loss_chest = F.mse_loss(values[:, 1], b_ret2[mb])
+                v_loss_path  = F.mse_loss(values[:, 2], b_ret3[mb])
+                v_loss = v_loss_goal + v_loss_chest + v_loss_path
+
+                # add shared terms to each objective loss so their gradients include value/entropy regularization
+                l0 = pg_loss0 + cfg.vf_coef * v_loss - cfg.ent_coef * entropy
+                l1 = pg_loss1 + cfg.vf_coef * v_loss - cfg.ent_coef * entropy
+                l2 = pg_loss2 + cfg.vf_coef * v_loss - cfg.ent_coef * entropy
+
+                if algo == "comoga":
+                    m = comoga_step(model, optimizer, [l0, l1, l2], CoMOGAConfig())
+                elif algo == "gcr":
+                    m = gcrppo_step(model, optimizer, [l0, l1, l2], GCRPPOConfig(order=(0, 1, 2)))
+                else:
+                    raise ValueError(algo)
+
+                # unified logging keys
+                m.update({
+                    "pg_loss": float((pg_loss0 + pg_loss1 + pg_loss2).item()),
+                    "v_loss": float(v_loss.item()),
+                    "entropy": float(entropy.item()),
+                    "approx_kl": 0.0,
+                    "clip_fraction": 0.0,
+                    "K1": float((-pg_loss0).item()),
+                    "K2": float((-pg_loss1).item()),
+                    "K3": float((-pg_loss2).item()),
+                })
+
 
             n_mb += 1
             for k in totals:
@@ -710,9 +830,10 @@ def ppo_update(
     metrics["pri_grad1"] = float(D_vec_u[1].item())  # chest
     metrics["pri_grad2"] = float(D_vec_u[2].item())  # path
 
-    metrics["order0"] = float(order[0])
-    metrics["order1"] = float(order[1])
-    metrics["order2"] = float(order[2])
+    order_tuple = order if order is not None else (-1, -1, -1)
+    metrics["order0"] = float(order_tuple[0])
+    metrics["order1"] = float(order_tuple[1])
+    metrics["order2"] = float(order_tuple[2])
 
     metrics["beta1_eff"] = float(fixed_beta_eff[0])
     metrics["beta2_eff"] = float(fixed_beta_eff[1])
